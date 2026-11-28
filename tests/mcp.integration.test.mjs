@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test, { before, after } from "node:test";
 import { execFileSync } from "node:child_process";
-import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -34,6 +34,10 @@ const previewDelete = async path => {
 
 before(async () => {
   await mkdir(join(repo, "nested"), { recursive: true });
+  await mkdir(join(root, "bin"), { recursive: true });
+  const cvVerifyPath = join(root, "bin", "cv-verify");
+  await writeFile(cvVerifyPath, '#!/bin/sh\nprintf "CV_VERIFY_SENTINEL cwd=%s\\n" "$PWD"\n');
+  await chmod(cvVerifyPath, 0o755);
   await mkdir(join(repo, ".aws"), { recursive: true });
   await mkdir(join(repo, ".ssh"), { recursive: true });
   await mkdir(join(repo, ".AWS"), { recursive: true });
@@ -89,7 +93,8 @@ before(async () => {
       REPO: repo,
       ALLOWED_NPM_SCRIPTS: "safe",
       COMMAND_CENTER_LOG: join(root, "command-center.log"),
-      MCP_SERVER_NAME: "mac-terminal-it"
+      MCP_SERVER_NAME: "mac-terminal-it",
+      HOME: root
     }
   });
   client = new Client({ name: "mac-terminal-it-tests", version: "1.0.0" });
@@ -103,7 +108,7 @@ after(async () => {
 
 test("registers expected MCP tools", async () => {
   const names = new Set((await client.listTools()).tools.map(tool => tool.name));
-  for (const name of ["git_sync", "search_code", "read_file", "preview_write", "write_file", "preview_delete", "delete_file", "run_npm_script", "run_command"]) {
+  for (const name of ["git_sync", "git_add", "git_commit", "git_push", "search_code", "read_file", "preview_write", "write_file", "preview_delete", "delete_file", "run_npm_script", "run_command"]) {
     assert.ok(names.has(name), "missing " + name);
   }
 });
@@ -169,6 +174,61 @@ test("git_sync refuses missing upstream and detached HEAD", async () => {
   execFileSync("git", ["checkout", "--detach", "HEAD"], { cwd: repo });
   assertError(await client.callTool({ name: "git_sync", arguments: { confirm: true } }), /detached HEAD/i);
   execFileSync("git", ["checkout", "-q", branchName], { cwd: repo });
+});
+
+
+test("git_add requires explicit confirmation and rejects protected or unsafe paths", async () => {
+  await writeFile(join(repo, "git-add-target.txt"), "stage me");
+  assert.equal((await client.callTool({ name: "git_add", arguments: { paths: ["git-add-target.txt"] } })).isError, true);
+  assertError(await client.callTool({ name: "git_add", arguments: { paths: [".env"], confirm: true } }), /protected paths/i);
+  assertError(await client.callTool({ name: "git_add", arguments: { paths: ["../outside.txt"], confirm: true } }), /safe|prohibited/i);
+  assertError(await client.callTool({ name: "git_add", arguments: { paths: ["linked-file.txt"], confirm: true } }), /symbolic links/i);
+  const result = await client.callTool({ name: "git_add", arguments: { paths: ["git-add-target.txt"], confirm: true } });
+  assert.notEqual(result.isError, true, output(result));
+  assert.match(output(result), /git-add-target\.txt/);
+  assert.match(execFileSync("git", ["status", "--short"], { cwd: repo, encoding: "utf8" }), /A  git-add-target\.txt/);
+});
+
+test("git_commit requires confirmation, scans staged content, and commits only staged changes", async () => {
+  assert.equal((await client.callTool({ name: "git_commit", arguments: { message: "missing confirmation" } })).isError, true);
+  await writeFile(join(repo, "public.txt"), "unstaged-only-change");
+  const result = await client.callTool({ name: "git_commit", arguments: { message: "Add integration-test fixture file", confirm: true } });
+  assert.notEqual(result.isError, true, output(result));
+  assert.match(output(result), /"success": true/);
+  assert.equal(execFileSync("git", ["log", "-1", "--pretty=%s"], { cwd: repo, encoding: "utf8" }).trim(), "Add integration-test fixture file");
+  const committedPaths = execFileSync("git", ["show", "--pretty=format:", "--name-only", "HEAD"], { cwd: repo, encoding: "utf8" }).trim();
+  assert.equal(committedPaths, "git-add-target.txt");
+  assert.match(execFileSync("git", ["status", "--porcelain"], { cwd: repo, encoding: "utf8" }), / M public\.txt/);
+  execFileSync("git", ["checkout", "--", "public.txt"], { cwd: repo });
+  assert.equal(execFileSync("git", ["status", "--porcelain"], { cwd: repo, encoding: "utf8" }).trim(), "");
+  assertError(await client.callTool({ name: "git_commit", arguments: { message: "nothing staged", confirm: true } }), /no staged changes/i);
+
+  assertError(await client.callTool({ name: "git_commit", arguments: { message: "nothing staged", confirm: true } }), /no staged changes/i);
+
+  const fakeAccessKey = ["AKIA", "1234567890ABCDEF"].join("");
+  await writeFile(join(repo, "suspicious.txt"), "AWS_ACCESS_KEY_ID=" + fakeAccessKey);
+  const stageSecret = await client.callTool({ name: "git_add", arguments: { paths: ["suspicious.txt"], confirm: true } });
+  assert.notEqual(stageSecret.isError, true, output(stageSecret));
+  assertError(await client.callTool({ name: "git_commit", arguments: { message: "must not commit credentials", confirm: true } }), /possible credential or private key/i);
+  execFileSync("git", ["reset", "HEAD", "--", "suspicious.txt"], { cwd: repo });
+  await rm(join(repo, "suspicious.txt"));
+});
+
+test("git_push requires confirmation and pushes only the current branch to its upstream", async () => {
+  assert.equal((await client.callTool({ name: "git_push", arguments: {} })).isError, true);
+  const before = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).trim();
+  await writeFile(join(repo, "public.txt"), "uncommitted tracked change");
+  assertError(await client.callTool({ name: "git_push", arguments: { confirm: true } }), /tracked changes remain/i);
+  execFileSync("git", ["checkout", "--", "public.txt"], { cwd: repo });
+  await writeFile(join(repo, "untracked-left-alone.txt"), "leave untouched");
+  const result = await client.callTool({ name: "git_push", arguments: { confirm: true } });
+  assert.notEqual(result.isError, true, output(result));
+  const value = JSON.parse(output(result));
+  assert.equal(value.success, true);
+  assert.equal(value.commit, before);
+  const remoteHead = execFileSync("git", ["--git-dir", bareRemote, "rev-parse", "refs/heads/" + branchName], { encoding: "utf8" }).trim();
+  assert.equal(remoteHead, before);
+  assert.equal(await readFile(join(repo, "untracked-left-alone.txt"), "utf8"), "leave untouched");
 });
 
 test("search excludes root and nested credential paths while returning public source", async () => {
@@ -246,6 +306,14 @@ test("delete token rejects a changed file", async () => {
 test("command runner rejects shell injection syntax", async () => {
   assertError(await client.callTool({ name: "run_command", arguments: { command: "git status --short --branch; touch injected" } }), /not approved/i);
   await assert.rejects(readFile(join(repo, "injected")), { code: "ENOENT" });
+});
+
+test("run_command permits only the dedicated no-argument cv-verify launcher", async () => {
+  const result = await client.callTool({ name: "run_command", arguments: { command: "cv-verify" } });
+  assert.notEqual(result.isError, true, output(result));
+  assert.match(output(result), /CV_VERIFY_SENTINEL cwd=/);
+  assertError(await client.callTool({ name: "run_command", arguments: { command: "cv-verify --unsafe" } }), /not approved/i);
+  assertError(await client.callTool({ name: "run_command", arguments: { command: "cv-verify && whoami" } }), /not approved/i);
 });
 
 test("run_command permits common exact read-only Git inspection commands", async () => {

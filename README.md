@@ -2,9 +2,12 @@
 
 A local [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server that connects ChatGPT to a deliberately scoped set of developer tools on a Mac. This project packages the implementation used for the original Collectors Vault Mac Terminal connection and makes its repository scope configurable for other projects.
 
-The server exposes thirteen tools:
+The server exposes sixteen tools:
 
 - `git_sync` (explicitly confirmed, clean-tree-only fast-forward from the configured upstream; refuses ahead/diverged histories)
+- `git_add` (explicit confirmation; stages only explicitly named regular files; rejects protected paths and symlinks)
+- `git_commit` (explicit confirmation; commits staged changes only; rejects protected paths and detected high-risk credentials)
+- `git_push` (explicit confirmation; normal non-force push to the current branch's configured upstream; verifies the remote commit)
 - `git_status`
 - `git_branches`
 - `git_log`
@@ -19,6 +22,8 @@ The server exposes thirteen tools:
 - `git_diff`
 
 Every write and deletion must first pass its matching preflight tool. Write preflight scans proposed content for likely names, email addresses, phone numbers, street addresses, local filesystem paths, AWS access keys, GitHub tokens, and private-key markers. Sensitive values are redacted in findings. Possible names are treated as review candidates, not verified identities. A preflight ticket expires after five minutes, is single-use, and is bound to the exact repository, path, operation, and SHA-256 hashes of the current and proposed content. Changes between preview and execution invalidate the ticket. Findings require explicit acknowledgement on the write call. These checks are heuristics, not a guarantee that all sensitive information will be detected.
+
+Git write operations are exposed as dedicated tools, not as shell commands. `git_add` requires a list of exact repository-relative file paths and `confirm=true`; it rejects path traversal, symlinks, directories, and protected credential paths. `git_commit` requires a message and `confirm=true`, commits only the index, checks whitespace errors, and scans the staged diff for high-risk credential/private-key patterns. `git_push` requires `confirm=true`, a configured upstream, and no tracked working-tree changes; it performs a normal non-force push and verifies that the remote branch points to the local commit. Untracked files are left untouched. These operations are not available through `run_command`.
 
 The command runner is intentionally allowlisted. It is not a general-purpose remote shell. `write_file` and `delete_file` reject sensitive paths and symlinks, and use no-follow file handles plus descriptor-based identity/content checks. Writes and deletions are serialized per path inside one MCP process. This is not an inter-process lock: another local process can still modify or replace a target concurrently. Node's standard filesystem API does not provide a fully race-free directory-descriptor-relative unlink operation, so hostile concurrent parent-directory or leaf replacement remains outside the guarantee. New files are created exclusively with restrictive permissions; updating an existing file requires `overwrite=true`. `read_file` rejects symlinks in every path component and caps reads at the output limit. `search_code` and `git_diff` exclude common credential directories, environment files, and key/certificate files (case-insensitively); `git_diff` also rejects explicitly requested sensitive paths. `run_npm_script` executes repository-defined code: only use it in repositories you trust. It passes `--ignore-scripts` to prevent npm pre/post lifecycle hooks, but the explicitly selected script itself is not sandboxed.
 
@@ -155,6 +160,7 @@ Examples:
 
 - "Check my Git status."
 - "Show me the latest commits."
+- "Stage these specific files, commit them with this message, and push the current branch."
 - "Find where the app handles authentication callbacks."
 - "Run the test script."
 
@@ -169,6 +175,7 @@ Before using or sharing a connection:
 - [ ] `REPO` points only to the intended project directory.
 - [ ] File access rejects paths outside the repository.
 - [ ] Shell commands are allowlisted and argument handling is reviewed.
+- [ ] Git staging, commits, and pushes use dedicated confirmation-gated tools; pushes are non-force and limited to the configured upstream.
 - [ ] File writes and deletions require one-use preflight tickets; repository-relative regular files only; sensitive paths and symlinks are rejected.
 - [ ] npm scripts are limited by `ALLOWED_NPM_SCRIPTS`.
 - [ ] Output limits and execution timeouts are enabled.

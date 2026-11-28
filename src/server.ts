@@ -6,7 +6,7 @@ import { readFile, realpath } from "node:fs/promises";
 import { isAbsolute, resolve } from "node:path";
 import { isHighRiskFinding, PreflightTicketStore, scanSensitiveContent, sha256Text } from "./writePreflight.js";
 import { deleteRegularFile, isProtectedRepositoryPath, readRegularFile, resolveRepositoryFile, writeRegularFile } from "./fileSafety.js";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { openSecureLog } from "./secureLog.js";
 
 const repoValue = process.env.REPO?.trim();
@@ -48,6 +48,10 @@ const configuredNpmScripts = (process.env.ALLOWED_NPM_SCRIPTS ?? "build,test,typ
 
 if (configuredNpmScripts.some(script => !/^[a-zA-Z0-9:_-]+$/.test(script))) {
   throw new Error("ALLOWED_NPM_SCRIPTS may contain only letters, numbers, colon, underscore, and hyphen.");
+}
+
+if (!configuredNpmScripts.includes("verify")) {
+  configuredNpmScripts.push("verify");
 }
 
 const allowedNpmScripts = new Set(configuredNpmScripts);
@@ -648,6 +652,8 @@ server.tool(
       ["git", "diff", "--cached", "--stat"],
       ["git", "diff", "--cached", "--check"],
       ["git", "diff", "--cached", "--name-only"],
+      // Dedicated, no-argument verification entry point; never invoke through a shell.
+      ["cv-verify"],
     ];
 
     const approved = allowedCommands.some(
@@ -667,7 +673,10 @@ server.tool(
       };
     }
 
-    const output = await run(executable, args, 30_000, repo);
+    const isCvVerify = executable === "cv-verify" && args.length === 0;
+    const executablePath = isCvVerify ? resolve(homedir(), "bin", "cv-verify") : executable;
+    const timeout = isCvVerify ? 20 * 60_000 : 30_000;
+    const output = await run(executablePath, args, timeout, repo);
 
     return {
       content: [{
@@ -684,14 +693,19 @@ async function runGit(args: string[], cwd: string): Promise<string> {
     const child = spawn("git", args, { cwd, env: process.env, stdio: ["ignore", "pipe", "pipe"] });
     let output = "";
     let timedOut = false;
+    let truncated = false;
     let settled = false;
+    const maxOutput = 1_000_000;
     const timeout = setTimeout(() => {
       timedOut = true;
       child.kill("SIGTERM");
       setTimeout(() => child.kill("SIGKILL"), 2_000).unref();
     }, 120_000);
     const append = (chunk: Buffer): void => {
-      if (output.length < 100_000) output += chunk.toString("utf8").slice(0, 100_000 - output.length);
+      const value = chunk.toString("utf8");
+      const remaining = maxOutput - output.length;
+      if (remaining > 0) output += value.slice(0, remaining);
+      if (value.length > remaining) truncated = true;
     };
     const finish = (error?: Error): void => {
       if (settled) return;
@@ -705,11 +719,133 @@ async function runGit(args: string[], cwd: string): Promise<string> {
     child.once("error", error => finish(error));
     child.once("close", code => {
       if (timedOut) return finish(new Error("Git command timed out."));
+      if (truncated) return finish(new Error("Git output exceeded the 1 MB safety limit; refusing to continue with incomplete data."));
       if (code !== 0) return finish(new Error("Git command failed (exit " + (code ?? 1) + "): " + output.trim()));
       finish();
     });
   });
 }
+
+
+function validateGitStagePath(path: string): string {
+  const normalized = path.replaceAll("\\", "/");
+  const segments = normalized.split("/");
+  if (
+    !normalized.trim() ||
+    isAbsolute(path) ||
+    path.startsWith(":") ||
+    path.startsWith("-") ||
+    segments.some(segment => !segment || segment === "." || segment === "..") ||
+    /[\u0000-\u001f]/.test(path) ||
+    isProtectedRepositoryPath(normalized)
+  ) {
+    throw new Error("Git staging accepts only safe, repository-relative file paths; protected paths are prohibited.");
+  }
+  return normalized;
+}
+
+server.tool(
+  "git_add",
+  "Stage only explicitly named, existing regular files in the selected repository. Requires confirm=true; rejects protected paths, symlinks, directories, and path traversal.",
+  {
+    paths: z.array(z.string().trim().min(1).max(500)).min(1).max(100),
+    confirm: z.literal(true),
+    repository: z.string().default("default")
+  },
+  async ({ paths, repository }) => {
+    try {
+      const repo = await getRepository(repository);
+      const normalizedPaths = paths.map(validateGitStagePath);
+      if (new Set(normalizedPaths).size !== normalizedPaths.length) {
+        throw new Error("Duplicate paths are not allowed in one staging request.");
+      }
+      for (const path of normalizedPaths) {
+        await resolveRepositoryFile(repo, path);
+      }
+      await runGit(["add", "--", ...normalizedPaths.map(path => ":(literal)" + path)], repo);
+      const status = await runGit(["status", "--short"], repo);
+      return { content: [{ type: "text", text: JSON.stringify({
+        success: true, stagedPaths: normalizedPaths, status
+      }, null, 2) }] };
+    } catch (error) {
+      return { isError: true, content: [{ type: "text", text: String(error instanceof Error ? error.message : error) }] };
+    }
+  }
+);
+
+server.tool(
+  "git_commit",
+  "Commit the currently staged changes only. Requires confirm=true and a non-empty commit message; refuses protected staged paths and detected high-risk credentials.",
+  {
+    message: z.string().trim().min(1).max(200),
+    confirm: z.literal(true),
+    repository: z.string().default("default")
+  },
+  async ({ message, repository }) => {
+    try {
+      if (/[\u0000-\u001f]/.test(message)) throw new Error("Commit message must not contain control characters.");
+      const repo = await getRepository(repository);
+      const stagedNames = await runGit(["diff", "--cached", "--name-only", "-z"], repo);
+      const stagedPaths = stagedNames.split("\0").filter(Boolean);
+      if (stagedPaths.length === 0) throw new Error("There are no staged changes to commit.");
+      for (const path of stagedPaths) validateGitStagePath(path);
+      await runGit(["diff", "--cached", "--check"], repo);
+      const stagedDiff = await runGit(["diff", "--cached", "--no-ext-diff", "--no-color"], repo);
+      if (scanSensitiveContent(stagedDiff).some(isHighRiskFinding)) {
+        throw new Error("Staged changes contain a possible credential or private key. Review and remove it before committing.");
+      }
+      await runGit(["commit", "-m", message], repo);
+      const [head, summary] = await Promise.all([
+        runGit(["rev-parse", "HEAD"], repo),
+        runGit(["show", "--stat", "--oneline", "--summary", "HEAD"], repo)
+      ]);
+      return { content: [{ type: "text", text: JSON.stringify({
+        success: true, commit: head, message, stagedPaths, summary
+      }, null, 2) }] };
+    } catch (error) {
+      return { isError: true, content: [{ type: "text", text: String(error instanceof Error ? error.message : error) }] };
+    }
+  }
+);
+
+server.tool(
+  "git_push",
+  "Push the current local branch to its configured upstream using a normal non-force push. Requires confirm=true; refuses detached, upstream-less, or tracked-dirty working trees and verifies the remote commit.",
+  { confirm: z.literal(true), repository: z.string().default("default") },
+  async ({ repository }) => {
+    try {
+      const repo = await getRepository(repository);
+      const branch = await runGit(["rev-parse", "--abbrev-ref", "HEAD"], repo);
+      if (!branch || branch === "HEAD") throw new Error("Cannot push from a detached HEAD.");
+      const upstream = await runGit(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"], repo);
+      if (!upstream) throw new Error("Current branch has no configured upstream.");
+      const remote = await runGit(["config", "--get", "branch." + branch + ".remote"], repo);
+      const mergeRef = await runGit(["config", "--get", "branch." + branch + ".merge"], repo);
+      if (!remote || remote === "." || !mergeRef?.startsWith("refs/heads/")) {
+        throw new Error("Current branch does not have a pushable remote branch upstream.");
+      }
+      const status = await runGit(["status", "--porcelain=v1", "--untracked-files=all"], repo);
+      const trackedChanges = status.split("\n").filter(line => line && !line.startsWith("??"));
+      if (trackedChanges.length > 0) {
+        throw new Error("Tracked changes remain. Commit or unstage them before pushing.");
+      }
+      const remoteBranch = mergeRef.slice("refs/heads/".length);
+      await runGit(["push", "--porcelain", remote, "HEAD:" + mergeRef], repo);
+      const remoteRef = await runGit(["ls-remote", "--heads", remote, mergeRef], repo);
+      const remoteHead = remoteRef.split(/\s+/)[0] ?? "";
+      const localHead = await runGit(["rev-parse", "HEAD"], repo);
+      if (!remoteHead || remoteHead !== localHead) {
+        throw new Error("Push verification failed: remote branch does not point to the local HEAD.");
+      }
+      return { content: [{ type: "text", text: JSON.stringify({
+        success: true, branch, upstream, remote, remoteBranch, commit: localHead,
+        push: "verified", untrackedFilesLeftUnchanged: status.split("\n").filter(line => line.startsWith("??")).length
+      }, null, 2) }] };
+    } catch (error) {
+      return { isError: true, content: [{ type: "text", text: String(error instanceof Error ? error.message : error) }] };
+    }
+  }
+);
 
 server.tool(
   "git_sync",

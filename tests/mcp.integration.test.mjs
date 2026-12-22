@@ -34,9 +34,24 @@ const previewDelete = async path => {
 
 before(async () => {
   await mkdir(join(repo, "nested"), { recursive: true });
+  await mkdir(join(repo, "bin"), { recursive: true });
+  await writeFile(join(repo, "bin", "cv-self-test"), 'printf "SELF_TEST_SENTINEL\\n"\n');
+  await writeFile(join(repo, "bin", "cv-integration-test"), 'printf "INTEGRATION_TEST_SENTINEL\\n"\n');
+  await writeFile(join(repo, "bin", "cv-hardening-test"), 'printf "HARDENING_TEST_SENTINEL\\n"\n');
+  await writeFile(join(repo, "bin", "cv"), 'printf "CV_HELPER_SENTINEL\\n"\n');
   await mkdir(join(root, "bin"), { recursive: true });
+  const macAgentDir = join(repo, "mac-agent");
+  await mkdir(macAgentDir, { recursive: true });
+  await writeFile(join(macAgentDir, "go.mod"), "module cybermanmac\\n\\ngo 1.23.4\\n");
+  const fakeGoPath = join(root, "bin", "go");
+  await writeFile(fakeGoPath, '#!/bin/sh\nprintf "GO_TEST_SENTINEL cwd=%s args=%s\\n" "$PWD" "$*"\n');
+  await chmod(fakeGoPath, 0o755);
+  const scriptsDir = join(repo, "scripts");
+  await mkdir(scriptsDir, { recursive: true });
+  await writeFile(join(scriptsDir, "restart-mcp-connector.sh"), '#!/bin/sh\nprintf "RESTART_SENTINEL\\n"\n');
+  await writeFile(join(scriptsDir, "approved-smoke.sh"), '#!/bin/sh\nprintf "APPROVED_SCRIPT_SENTINEL %s\\n" "$1"\n');
   const cvVerifyPath = join(root, "bin", "cv-verify");
-  await writeFile(cvVerifyPath, '#!/bin/sh\nprintf "CV_VERIFY_SENTINEL cwd=%s\\n" "$PWD"\n');
+  await writeFile(cvVerifyPath, '#!/bin/sh\nprintf "CV_VERIFY_SENTINEL cwd=%s\\n" "$PWD"\nsleep 1\nprintf "CV_VERIFY_FINISHED\\n"\n');
   await chmod(cvVerifyPath, 0o755);
   await mkdir(join(repo, ".aws"), { recursive: true });
   await mkdir(join(repo, ".ssh"), { recursive: true });
@@ -91,7 +106,9 @@ before(async () => {
     env: {
       ...process.env,
       REPO: repo,
+      ALLOWED_REPOS: "cv-toolkit=" + repo + ";cybermanmac=" + repo + ";chatgpt-mac-terminal-mcp=" + repo,
       ALLOWED_NPM_SCRIPTS: "safe",
+      PATH: join(root, "bin") + ":" + (process.env.PATH ?? ""),
       COMMAND_CENTER_LOG: join(root, "command-center.log"),
       MCP_SERVER_NAME: "mac-terminal-it",
       HOME: root
@@ -108,10 +125,31 @@ after(async () => {
 
 test("registers expected MCP tools", async () => {
   const names = new Set((await client.listTools()).tools.map(tool => tool.name));
-  for (const name of ["git_sync", "git_add", "git_commit", "git_push", "search_code", "read_file", "preview_write", "write_file", "preview_delete", "delete_file", "run_npm_script", "run_command"]) {
+  for (const name of ["git_sync", "git_add", "git_commit", "git_push", "search_code", "read_file", "preview_write", "write_file", "preview_delete", "delete_file", "run_npm_script", "run_command", "start_cv_verify", "get_cv_verify_status", "get_cv_verify_result", "run_local_command", "request_command_approval", "approve_command", "list_command_approvals", "revoke_command_approval"]) {
     assert.ok(names.has(name), "missing " + name);
   }
 });
+
+test("run_local_command executes normal shell syntax in the selected repository", async () => {
+  const command = "printf 'LOCAL_SHELL_FIRST\\n'; printf 'LOCAL_SHELL_SECOND cwd=%s\\n' \"$PWD\"";
+  const result = await client.callTool({
+    name: "run_local_command",
+    arguments: { command, repository: "default" }
+  });
+  assert.notEqual(result.isError, true, output(result));
+  assert.match(output(result), /LOCAL_SHELL_FIRST/);
+  assert.match(output(result), /LOCAL_SHELL_SECOND cwd=/);
+  assert.match(output(result), /RESULT       SUCCESS/);
+});
+
+test("run_local_command rejects invalid timeout values", async () => {
+  const result = await client.callTool({
+    name: "run_local_command",
+    arguments: { command: "printf should-not-run", timeoutMs: 1 }
+  });
+  assert.equal(result.isError, true);
+});
+
 
 
 test("git_sync requires explicit confirmation", async () => {
@@ -308,12 +346,184 @@ test("command runner rejects shell injection syntax", async () => {
   await assert.rejects(readFile(join(repo, "injected")), { code: "ENOENT" });
 });
 
-test("run_command permits only the dedicated no-argument cv-verify launcher", async () => {
-  const result = await client.callTool({ name: "run_command", arguments: { command: "cv-verify" } });
+test("script approvals require confirmation and pin exact arguments and content", async () => {
+  const requested = await client.callTool({
+    name: "request_command_approval",
+    arguments: { command: "bash scripts/approved-smoke.sh alpha", repository: "chatgpt-mac-terminal-mcp" }
+  });
+  assert.notEqual(requested.isError, true, output(requested));
+  const pending = JSON.parse(output(requested));
+  assert.equal(pending.executesNothing, true);
+  assert.equal(pending.approvalRequired, true);
+  assert.equal(pending.risk, "low");
+  assert.match(pending.scriptSha256, /^[a-f0-9]{64}$/);
+
+  assertError(await client.callTool({
+    name: "run_command",
+    arguments: { command: "bash scripts/approved-smoke.sh alpha", repository: "chatgpt-mac-terminal-mcp" }
+  }), /not approved/i);
+
+  const approved = await client.callTool({
+    name: "approve_command",
+    arguments: { requestId: pending.requestId, confirm: true }
+  });
+  assert.notEqual(approved.isError, true, output(approved));
+  assert.equal(JSON.parse(output(approved)).persistent, true);
+
+  const executed = await client.callTool({
+    name: "run_command",
+    arguments: { command: "bash scripts/approved-smoke.sh alpha", repository: "chatgpt-mac-terminal-mcp" }
+  });
+  assert.notEqual(executed.isError, true, output(executed));
+  assert.match(output(executed), /APPROVED_SCRIPT_SENTINEL alpha/);
+
+  assertError(await client.callTool({
+    name: "run_command",
+    arguments: { command: "bash scripts/approved-smoke.sh beta", repository: "chatgpt-mac-terminal-mcp" }
+  }), /not approved/i);
+
+  await writeFile(join(repo, "scripts", "approved-smoke.sh"), '#!/bin/sh\\nprintf "CHANGED_SCRIPT\\\\n" "$1"\\n');
+  assertError(await client.callTool({
+    name: "run_command",
+    arguments: { command: "bash scripts/approved-smoke.sh alpha", repository: "chatgpt-mac-terminal-mcp" }
+  }), /not approved/i);
+});
+
+test("command approvals can be listed and revoked", async () => {
+  const requested = await client.callTool({
+    name: "request_command_approval",
+    arguments: { command: "bash scripts/approved-smoke.sh alpha", repository: "chatgpt-mac-terminal-mcp" }
+  });
+  assert.notEqual(requested.isError, true, output(requested));
+  const pending = JSON.parse(output(requested));
+  const approved = await client.callTool({
+    name: "approve_command",
+    arguments: { requestId: pending.requestId, confirm: true }
+  });
+  assert.notEqual(approved.isError, true, output(approved));
+  const approval = JSON.parse(output(approved));
+  const listed = await client.callTool({ name: "list_command_approvals", arguments: {} });
+  assert.notEqual(listed.isError, true, output(listed));
+  assert.ok(JSON.parse(output(listed)).some(item => item.approvalId === approval.approvalId));
+  const revoked = await client.callTool({
+    name: "revoke_command_approval",
+    arguments: { approvalId: approval.approvalId }
+  });
+  assert.notEqual(revoked.isError, true, output(revoked));
+  assert.equal(JSON.parse(output(revoked)).revoked, true);
+  assertError(await client.callTool({
+    name: "run_command",
+    arguments: { command: "bash scripts/approved-smoke.sh alpha", repository: "chatgpt-mac-terminal-mcp" }
+  }), /not approved/i);
+});
+
+test("high-risk script approvals require the additional acknowledgement", async () => {
+  await writeFile(join(repo, "scripts", "high-risk-smoke.sh"), "#!/bin/sh\nrm -f /tmp/not-run\n");
+  const requested = await client.callTool({
+    name: "request_command_approval",
+    arguments: { command: "bash scripts/high-risk-smoke.sh", repository: "chatgpt-mac-terminal-mcp" }
+  });
+  assert.notEqual(requested.isError, true, output(requested));
+  const pending = JSON.parse(output(requested));
+  assert.equal(pending.risk, "high");
+  assertError(await client.callTool({
+    name: "approve_command",
+    arguments: { requestId: pending.requestId, confirm: true }
+  }), /high-risk confirmation/i);
+  const approved = await client.callTool({
+    name: "approve_command",
+    arguments: { requestId: pending.requestId, confirm: true, confirmHighRisk: true }
+  });
+  assert.notEqual(approved.isError, true, output(approved));
+});
+
+test("cv-verify runs detached, prevents duplicate starts, and returns its final log and exit code", async () => {
+  const started = await client.callTool({ name: "run_command", arguments: { command: "cv-verify" } });
+  assert.notEqual(started.isError, true, output(started));
+  const run = JSON.parse(output(started));
+  assert.equal(run.status, "running");
+  assert.ok(run.runId);
+
+  assertError(await client.callTool({ name: "start_cv_verify", arguments: {} }), /already running|start is already being processed/i);
+
+  let status;
+  for (let attempt = 0; attempt < 50; attempt++) {
+    const checked = await client.callTool({ name: "get_cv_verify_status", arguments: {} });
+    assert.notEqual(checked.isError, true, output(checked));
+    status = JSON.parse(output(checked));
+    if (status.status !== "running") break;
+    await new Promise(resolveDelay => setTimeout(resolveDelay, 100));
+  }
+  assert.equal(status.status, "completed", JSON.stringify(status));
+  assert.equal(status.exitCode, 0);
+
+  const result = await client.callTool({ name: "get_cv_verify_result", arguments: {} });
   assert.notEqual(result.isError, true, output(result));
-  assert.match(output(result), /CV_VERIFY_SENTINEL cwd=/);
+  const value = JSON.parse(output(result));
+  assert.equal(value.status, "completed");
+  assert.equal(value.exitCode, 0);
+  assert.match(value.log, /CV_VERIFY_SENTINEL cwd=/);
+  assert.match(value.log, /CV_VERIFY_FINISHED/);
+
   assertError(await client.callTool({ name: "run_command", arguments: { command: "cv-verify --unsafe" } }), /not approved/i);
   assertError(await client.callTool({ name: "run_command", arguments: { command: "cv-verify && whoami" } }), /not approved/i);
+});
+
+test("run_command permits only fixed toolkit test commands in the cv-toolkit repository", async () => {
+  const cases = [
+    ["bash bin/cv-self-test --source-only", /SELF_TEST_SENTINEL/],
+    ["bash bin/cv-integration-test", /INTEGRATION_TEST_SENTINEL/],
+    ["bash bin/cv-hardening-test", /HARDENING_TEST_SENTINEL/],
+    ["bash -n bin/cv bin/cv-self-test bin/cv-integration-test bin/cv-hardening-test", /RESULT       SUCCESS/]
+  ];
+  for (const [command, expected] of cases) {
+    const result = await client.callTool({ name: "run_command", arguments: { command, repository: "cv-toolkit" } });
+    assert.notEqual(result.isError, true, command + ": " + output(result));
+    assert.match(output(result), expected);
+  }
+  assertError(await client.callTool({ name: "run_command", arguments: { command: "bash bin/cv-hardening-test" } }), /restricted to the cv-toolkit/i);
+  assertError(await client.callTool({ name: "run_command", arguments: { command: "bash -c whoami", repository: "cv-toolkit" } }), /not approved/i);
+  assertError(await client.callTool({ name: "run_command", arguments: { command: "bash bin/cv-hardening-test; whoami", repository: "cv-toolkit" } }), /not approved/i);
+});
+
+test("run_command permits Go tests only in CybermanMac's mac-agent module", async () => {
+  const result = await client.callTool({
+    name: "run_command",
+    arguments: { command: "go test ./...", repository: "cybermanmac" }
+  });
+  assert.notEqual(result.isError, true, output(result));
+  assert.match(output(result), /GO_TEST_SENTINEL/);
+  assert.match(output(result), /args=test \.\/\.\.\./);
+  assert.match(output(result), /cwd=.*[\\/]repo[\\/]mac-agent/);
+  assertError(await client.callTool({
+    name: "run_command",
+    arguments: { command: "go test ./...", repository: "cv-toolkit" }
+  }), /restricted to the cybermanmac/i);
+  assertError(await client.callTool({
+    name: "run_command",
+    arguments: { command: "go test ./... && whoami", repository: "cybermanmac" }
+  }), /not approved/i);
+  assertError(await client.callTool({
+    name: "run_command",
+    arguments: { command: "go test ./... -run Test", repository: "cybermanmac" }
+  }), /not approved/i);
+});
+
+test("connector restart runs only its fixed maintenance script in the MCP repository", async () => {
+  const result = await client.callTool({
+    name: "run_command",
+    arguments: { command: "bash scripts/restart-mcp-connector.sh", repository: "chatgpt-mac-terminal-mcp" }
+  });
+  assert.notEqual(result.isError, true, output(result));
+  assert.match(output(result), /RESTART_SENTINEL/);
+  assertError(await client.callTool({
+    name: "run_command",
+    arguments: { command: "bash scripts/restart-mcp-connector.sh", repository: "cv-toolkit" }
+  }), /restricted to the chatgpt-mac-terminal-mcp/i);
+  assertError(await client.callTool({
+    name: "run_command",
+    arguments: { command: "bash scripts/restart-mcp-connector.sh; whoami", repository: "chatgpt-mac-terminal-mcp" }
+  }), /not approved/i);
 });
 
 test("run_command permits common exact read-only Git inspection commands", async () => {

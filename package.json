@@ -5,7 +5,8 @@
   "type": "module",
   "scripts": {
     "build": "tsc",
-    "test": "npm run build && node --test tests/*.test.mjs"
+    "test": "npm run build && node --test tests/*.test.mjs",
+    "verify": "npm test && MCP_TESTS_ALREADY_PASSED=1 bash scripts/restart-mcp-connector.sh"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",

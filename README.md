@@ -2,7 +2,7 @@
 
 A local [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server that connects ChatGPT to a deliberately scoped set of developer tools on a Mac. This project packages the implementation used for the original Collectors Vault Mac Terminal connection and makes its repository scope configurable for other projects.
 
-The server exposes sixteen tools:
+The server exposes twenty-three tools:
 
 - `git_sync` (explicitly confirmed, clean-tree-only fast-forward from the configured upstream; refuses ahead/diverged histories)
 - `git_add` (explicit confirmation; stages only explicitly named regular files; rejects protected paths and symlinks)
@@ -18,14 +18,34 @@ The server exposes sixteen tools:
 - `preview_delete` (read-only file hash and approval ticket)
 - `delete_file` (requires a matching, one-use `preview_delete` ticket)
 - `run_npm_script`
-- `run_command`
+- `run_command` (exact built-in allowlist plus explicitly approved, SHA-256-pinned Bash scripts; `cv-verify` delegates to the asynchronous runner)
+- `run_local_command` (standing-authorized local shell access in a selected repository, with configurable execution timeout)
+- `request_command_approval`, `approve_command`, `list_command_approvals`, and `revoke_command_approval` (explicit, persistent script approvals)
+- `start_cv_verify` (starts the full verification in a detached worker and returns a run ID immediately)
+- `get_cv_verify_status` (checks the most recent run state)
+- `get_cv_verify_result` (returns the recorded exit code and captured log)
 - `git_diff`
 
 Every write and deletion must first pass its matching preflight tool. Write preflight scans proposed content for likely names, email addresses, phone numbers, street addresses, local filesystem paths, AWS access keys, GitHub tokens, and private-key markers. Sensitive values are redacted in findings. Possible names are treated as review candidates, not verified identities. A preflight ticket expires after five minutes, is single-use, and is bound to the exact repository, path, operation, and SHA-256 hashes of the current and proposed content. Changes between preview and execution invalidate the ticket. Findings require explicit acknowledgement on the write call. These checks are heuristics, not a guarantee that all sensitive information will be detected.
 
 Git write operations are exposed as dedicated tools, not as shell commands. `git_add` requires a list of exact repository-relative file paths and `confirm=true`; it rejects path traversal, symlinks, directories, and protected credential paths. `git_commit` requires a message and `confirm=true`, commits only the index, checks whitespace errors, and scans the staged diff for high-risk credential/private-key patterns. `git_push` requires `confirm=true`, a configured upstream, and no tracked working-tree changes; it performs a normal non-force push and verifies that the remote branch points to the local commit. Untracked files are left untouched. These operations are not available through `run_command`.
 
-The command runner is intentionally allowlisted. It is not a general-purpose remote shell. `write_file` and `delete_file` reject sensitive paths and symlinks, and use no-follow file handles plus descriptor-based identity/content checks. Writes and deletions are serialized per path inside one MCP process. This is not an inter-process lock: another local process can still modify or replace a target concurrently. Node's standard filesystem API does not provide a fully race-free directory-descriptor-relative unlink operation, so hostile concurrent parent-directory or leaf replacement remains outside the guarantee. New files are created exclusively with restrictive permissions; updating an existing file requires `overwrite=true`. `read_file` rejects symlinks in every path component and caps reads at the output limit. `search_code` and `git_diff` exclude common credential directories, environment files, and key/certificate files (case-insensitively); `git_diff` also rejects explicitly requested sensitive paths. `run_npm_script` executes repository-defined code: only use it in repositories you trust. It passes `--ignore-scripts` to prevent npm pre/post lifecycle hooks, but the explicitly selected script itself is not sandboxed.
+`run_local_command` is the general-purpose local development runner. It executes the supplied shell command in the selected repository using the Mac user account, so it can run scripts, builds, tests, Git, Docker, and other local tools without per-command script approvals. It is intentionally powerful and is not a sandbox; only use it for work the user has authorized. Do not use it to create or modify AWS resources. The narrower `run_command` allowlist and hash-bound approval tools remain available for workflows that need those controls.
+
+The command runner is intentionally allowlisted. It is not a general-purpose remote shell. It includes four exact toolkit test commands (`bash bin/cv-self-test --source-only`, `bash bin/cv-integration-test`, `bash bin/cv-hardening-test`, and the fixed `bash -n` syntax check), and those commands are accepted only when the selected repository alias is `cv-toolkit`. The server passes constant arguments directly to Bash; arbitrary Bash flags, shell expressions, and unapproved scripts are rejected; approved scripts remain bound to one repository alias and exact arguments. Test commands have a 20-minute timeout. `write_file` and `delete_file` reject sensitive paths and symlinks, and use no-follow file handles plus descriptor-based identity/content checks. Writes and deletions are serialized per path inside one MCP process. This is not an inter-process lock: another local process can still modify or replace a target concurrently. Node's standard filesystem API does not provide a fully race-free directory-descriptor-relative unlink operation, so hostile concurrent parent-directory or leaf replacement remains outside the guarantee. New files are created exclusively with restrictive permissions; updating an existing file requires `overwrite=true`. `read_file` rejects symlinks in every path component and caps reads at the output limit. `search_code` and `git_diff` exclude common credential directories, environment files, and key/certificate files (case-insensitively); `git_diff` also rejects explicitly requested sensitive paths. `run_npm_script` executes repository-defined code: only use it in repositories you trust. It passes `--ignore-scripts` to prevent npm pre/post lifecycle hooks, but the explicitly selected script itself is not sandboxed.
+
+
+### Approval-gated local Bash scripts
+
+The MCP server can request approval for one exact Bash script invocation through `request_command_approval`. Requests are limited to regular, repository-relative scripts under the selected repository alias. Shell operators, shell expansion, absolute script paths, and path traversal are rejected. The request inspects the script but does not execute it.
+
+The user must explicitly approve the returned request ID through `approve_command`. The approval binds the selected repository alias, exact argument list, script path, and SHA-256 of the script contents. `run_command` executes the script only when that exact approval exists and the script hash still matches. Editing the script, changing arguments, or selecting another repository invalidates the approval. Approvals are persistent in `~/.config/chatgpt-mac-terminal-mcp/command-approvals.json`, with private directory/file permissions; no connector restart is required because the store is read on each execution.
+
+Script content is classified as low, medium, or high risk. High-risk scripts require the additional `confirmHighRisk=true` acknowledgement on approval. Use `list_command_approvals` to inspect saved approvals and `revoke_command_approval` to revoke one by its approval ID. Approval is a user authorization boundary, not a sandbox: a script can still perform any operation its process account is permitted to perform. Inspect script contents before approving, especially scripts from repositories that execute generated or downloaded code.
+
+### Asynchronous Collector's Vault verification
+
+The `cv-verify` command is launched only through the dedicated no-argument allowlist entry. The MCP server starts a detached Node worker and returns immediately rather than waiting for the full test/build/E2E sequence. Use `start_cv_verify` to begin a run, `get_cv_verify_status` to poll it, and `get_cv_verify_result` to retrieve its final exit code and log. A second start is rejected while the previous worker is active. Run state and logs are stored under `~/.cache/chatgpt-mac-terminal-mcp/cv-verify` with private file permissions, so a dropped MCP request or server reconnection does not terminate the verification. The worker allows up to 60 minutes for the complete `cv-verify` command.
 
 ## Architecture
 
@@ -164,7 +184,7 @@ Examples:
 - "Find where the app handles authentication callbacks."
 - "Run the test script."
 
-The server tools accept an optional `repository` alias (defaulting to `default`). For example, select `collectors-vault` or `mac-terminal-mcp` when those aliases are configured in `ALLOWED_REPOS`. The server only runs npm scripts included in `ALLOWED_NPM_SCRIPTS` and present in the selected repository's `package.json`. The separate `run_command` tool supports only exact commands implemented in its allowlist. Natural-language requests do not bypass those restrictions.
+The server tools accept an optional `repository` alias (defaulting to `default`). For example, select `collectors-vault` or `mac-terminal-mcp` when those aliases are configured in `ALLOWED_REPOS`. The server only runs npm scripts included in `ALLOWED_NPM_SCRIPTS` and present in the selected repository's `package.json`. The separate `run_command` tool supports only exact commands implemented in its allowlist. Natural-language requests do not bypass those restrictions. The exact `go test ./...` command is additionally restricted to the `cybermanmac` alias and runs with `mac-agent` as its working directory; it cannot be used to execute arbitrary Go commands or test another repository. Connector restart is available only as the exact `bash scripts/restart-mcp-connector.sh` command under the `chatgpt-mac-terminal-mcp` alias. The `verify` npm script runs the complete connector test suite, checks the compiled entry points, and safely restarts the configured MCP tunnel so the updated tool allowlist is loaded.
 
 ## Security checklist
 

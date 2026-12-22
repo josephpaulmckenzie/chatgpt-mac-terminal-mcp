@@ -8,6 +8,8 @@ import { isHighRiskFinding, PreflightTicketStore, scanSensitiveContent, sha256Te
 import { deleteRegularFile, isProtectedRepositoryPath, readRegularFile, resolveRepositoryFile, writeRegularFile } from "./fileSafety.js";
 import { homedir, tmpdir } from "node:os";
 import { openSecureLog } from "./secureLog.js";
+import { getCvVerifyResult, getCvVerifyStatus, startCvVerify } from "./cvVerify.js";
+import { CommandApprovalStore } from "./commandApprovals.js";
 
 const repoValue = process.env.REPO?.trim();
 if (!repoValue) {
@@ -57,6 +59,7 @@ if (!configuredNpmScripts.includes("verify")) {
 const allowedNpmScripts = new Set(configuredNpmScripts);
 const MAX_OUTPUT = 150_000;
 const preflightTickets = new PreflightTicketStore();
+const commandApprovals = new CommandApprovalStore();
 
 async function currentFileSha256(path: string): Promise<string | null> {
   try {
@@ -185,8 +188,15 @@ async function run(
       const elapsed = ((Date.now() - startedAt) / 1000).toFixed(2);
       const plain = output.replace(/\u001b\[[0-9;]*m/g, "");
 
-      const passed = plain.match(/\b(\d+)\s+passed\b/i)?.[1];
-      const failed = plain.match(/\b(\d+)\s+failed\b/i)?.[1];
+      // Prefer the explicit "Passed: N" / "Failed: N" summaries emitted
+      // by the CV shell suites. Restrict whitespace to one line so the old
+      // fallback cannot mistake "Passed: 27\\nFailed: 0" for 27 failures.
+      const passed =
+        plain.match(/(?:^|\\n)[ \\t]*Passed:[ \\t]*(\\d+)[ \\t]*(?=\\r?$)/im)?.[1] ??
+        plain.match(/\\b(\\d+)[ \\t]+passed\\b/i)?.[1];
+      const failed =
+        plain.match(/(?:^|\\n)[ \\t]*Failed:[ \\t]*(\\d+)[ \\t]*(?=\\r?$)/im)?.[1] ??
+        plain.match(/\\b(\\d+)[ \\t]+failed\\b/i)?.[1];
       const filesPassed = plain.match(/Test Files\s+(\d+)\s+passed/i)?.[1];
 
       const status = exitCode === 0 ? "SUCCESS" : "FAILED";
@@ -608,14 +618,128 @@ server.tool(
 );
 
 server.tool(
+  "start_cv_verify",
+  "Start the full cv-verify suite in a detached worker. Returns immediately with a run ID; use the status and result tools to monitor it.",
+  { repository: z.string().default("default") },
+  async ({ repository }) => {
+    try { return { content: [{ type: "text", text: await startCvVerify(await getRepository(repository)) }] }; }
+    catch (error) { return { isError: true, content: [{ type: "text", text: String(error instanceof Error ? error.message : error) }] }; }
+  }
+);
+
+server.tool(
+  "get_cv_verify_status",
+  "Check whether the most recent full cv-verify run is still running or has completed.",
+  {},
+  async () => {
+    try { return { content: [{ type: "text", text: await getCvVerifyStatus() }] }; }
+    catch (error) { return { isError: true, content: [{ type: "text", text: String(error instanceof Error ? error.message : error) }] }; }
+  }
+);
+
+server.tool(
+  "get_cv_verify_result",
+  "Retrieve the final exit code and captured output from the most recent cv-verify run.",
+  {},
+  async () => {
+    try { return { content: [{ type: "text", text: await getCvVerifyResult() }] }; }
+    catch (error) { return { isError: true, content: [{ type: "text", text: String(error instanceof Error ? error.message : error) }] }; }
+  }
+);
+
+
+server.tool(
+  "request_command_approval",
+  "Request approval for one exact Bash script invocation in the selected repository. The script is inspected and SHA-256 pinned; no command is executed.",
+  {
+    command: z.string().trim().min(1).max(1000),
+    repository: z.string().default("default")
+  },
+  async ({ command, repository }) => {
+    try {
+      const request = await commandApprovals.request(command, repository, await getRepository(repository));
+      return { content: [{ type: "text", text: JSON.stringify({
+        requestId: request.id,
+        command: ["bash", request.scriptPath, ...request.args].join(" "),
+        repository: request.repository,
+        scriptSha256: request.sha256,
+        risk: request.risk,
+        requestedAt: request.requestedAt,
+        executesNothing: true,
+        approvalRequired: true
+      }, null, 2) }] };
+    } catch (error) {
+      return { isError: true, content: [{ type: "text", text: String(error instanceof Error ? error.message : error) }] };
+    }
+  }
+);
+
+server.tool(
+  "approve_command",
+  "Persist explicit user approval for a pending exact Bash script invocation. High-risk scripts require confirmHighRisk=true as a separate acknowledgement.",
+  {
+    requestId: z.string().uuid(),
+    confirm: z.literal(true),
+    confirmHighRisk: z.boolean().default(false)
+  },
+  async ({ requestId, confirm, confirmHighRisk }) => {
+    try {
+      const approved = await commandApprovals.approve(requestId, confirm, confirmHighRisk);
+      return { content: [{ type: "text", text: JSON.stringify({
+        approved: true,
+        approvalId: approved.approvalId,
+        repository: approved.repository,
+        scriptPath: approved.scriptPath,
+        args: approved.args,
+        scriptSha256: approved.sha256,
+        risk: approved.risk,
+        approvedAt: approved.approvedAt,
+        persistent: true,
+        restartRequired: false
+      }, null, 2) }] };
+    } catch (error) {
+      return { isError: true, content: [{ type: "text", text: String(error instanceof Error ? error.message : error) }] };
+    }
+  }
+);
+
+server.tool(
+  "list_command_approvals",
+  "List persistent exact Bash script approvals and their pinned SHA-256 hashes.",
+  {},
+  async () => {
+    try {
+      return { content: [{ type: "text", text: JSON.stringify(await commandApprovals.list(), null, 2) }] };
+    } catch (error) {
+      return { isError: true, content: [{ type: "text", text: String(error instanceof Error ? error.message : error) }] };
+    }
+  }
+);
+
+
+server.tool(
+  "revoke_command_approval",
+  "Revoke one persistent command approval by its approvalId.",
+  { approvalId: z.string().uuid() },
+  async ({ approvalId }) => {
+    try {
+      const revoked = await commandApprovals.revoke(approvalId);
+      return { content: [{ type: "text", text: JSON.stringify({ revoked, approvalId }, null, 2) }] };
+    } catch (error) {
+      return { isError: true, content: [{ type: "text", text: String(error instanceof Error ? error.message : error) }] };
+    }
+  }
+);
+
+server.tool(
   "run_command",
-  "Execute an exact allowlisted read-only command in the configured repository and stream its output to the Mac Terminal.",
+  "Execute exact allowlisted diagnostics and toolkit test suites. cv-verify runs asynchronously; use its status/result tools. Toolkit tests are restricted to cv-toolkit.",
   { command: z.string().trim().min(1).max(300), repository: z.string().default("default") },
   async ({ command, repository }) => {
     const repo = await getRepository(repository);
     const parts = command.trim().split(/\s+/);
     const executable = parts.shift() ?? "";
-    const args = parts;
+    const args = parts.map(part => part.startsWith("~/") ? resolve(homedir(), part.slice(2)) : part);
 
     const allowedCommands = [
       ["pwd"],
@@ -654,16 +778,27 @@ server.tool(
       ["git", "diff", "--cached", "--name-only"],
       // Dedicated, no-argument verification entry point; never invoke through a shell.
       ["cv-verify"],
+      // CybermanMac Go tests: fixed argv, executed only from its mac-agent module.
+      ["go", "test", "./..."],
+      // Restart only through the repository's reviewed, fixed connector-maintenance script.
+      ["bash", "scripts/restart-mcp-connector.sh"],
+      // Fixed test entry points; bash receives constant argv and is never given user-authored shell text.
+      ["bash", "bin/cv-self-test", "--source-only"],
+      ["bash", "bin/cv-integration-test"],
+      ["bash", "bin/cv-hardening-test"],
+      ["bash", "-n", "bin/cv", "bin/cv-self-test", "bin/cv-integration-test", "bin/cv-hardening-test"],
     ];
 
-    const approved = allowedCommands.some(
+    const builtInApproved = allowedCommands.some(
       candidate =>
         candidate.length === parts.length + 1 &&
         candidate[0] === executable &&
         candidate.slice(1).every((value, index) => value === args[index])
     );
+    const approvedScript = executable === "bash" &&
+      await commandApprovals.isApproved(command, repository, repo);
 
-    if (!approved) {
+    if (!builtInApproved && !approvedScript) {
       return {
         isError: true,
         content: [{
@@ -674,16 +809,49 @@ server.tool(
     }
 
     const isCvVerify = executable === "cv-verify" && args.length === 0;
+    const isConnectorRestart = executable === "bash" && args.length === 1 && args[0] === "scripts/restart-mcp-connector.sh";
+    const isToolkitTest = executable === "bash" && (
+      (args.length === 2 && args[0] === "bin/cv-self-test" && args[1] === "--source-only") ||
+      (args.length === 1 && ["bin/cv-integration-test", "bin/cv-hardening-test"].includes(args[0])) ||
+      (args[0] === "-n")
+    );
+    const isCybermanGoTest = executable === "go" && args.length === 2 && args[0] === "test" && args[1] === "./...";
+    if (isToolkitTest && repository !== "cv-toolkit") {
+      return { isError: true, content: [{ type: "text", text: "Toolkit test commands are restricted to the cv-toolkit repository alias." }] };
+    }
+    if (isCybermanGoTest && repository !== "cybermanmac") {
+      return { isError: true, content: [{ type: "text", text: "Go test commands are restricted to the cybermanmac repository alias." }] };
+    }
+    if (isConnectorRestart && repository !== "chatgpt-mac-terminal-mcp") {
+      return { isError: true, content: [{ type: "text", text: "Connector restart is restricted to the chatgpt-mac-terminal-mcp repository alias." }] };
+    }
     const executablePath = isCvVerify ? resolve(homedir(), "bin", "cv-verify") : executable;
-    const timeout = isCvVerify ? 20 * 60_000 : 30_000;
-    const output = await run(executablePath, args, timeout, repo);
+    const timeout = (isCvVerify || isToolkitTest || isCybermanGoTest || isConnectorRestart) ? 20 * 60_000 : 30_000;
+    if (isCvVerify) {
+      try { return { content: [{ type: "text", text: await startCvVerify(repo) }] }; }
+      catch (error) { return { isError: true, content: [{ type: "text", text: String(error instanceof Error ? error.message : error) }] }; }
+    }
 
-    return {
-      content: [{
-        type: "text",
-        text: output
-      }]
-    };
+    const executionCwd = isCybermanGoTest ? resolve(repo, "mac-agent") : repo;
+    const output = await run(executablePath, args, timeout, executionCwd);
+    return { content: [{ type: "text", text: output }] };
+  }
+);
+
+
+server.tool(
+  "run_local_command",
+  "Run a user-authorized local shell command in the selected repository. Supports normal shell syntax, scripts, builds, tests, Git, Docker, and local administration. This tool runs with the Mac user's permissions; inspect commands before execution and do not use it to create or modify AWS resources.",
+  {
+    command: z.string().trim().min(1).max(10_000),
+    repository: z.string().default("default"),
+    timeoutMs: z.number().int().min(1_000).max(1_200_000).default(120_000)
+  },
+  async ({ command, repository, timeoutMs }) => {
+    const repo = await getRepository(repository);
+    const shell = process.platform === "darwin" ? "/bin/zsh" : "/bin/bash";
+    const output = await run(shell, ["-c", command], timeoutMs, repo);
+    return { content: [{ type: "text", text: output }] };
   }
 );
 
